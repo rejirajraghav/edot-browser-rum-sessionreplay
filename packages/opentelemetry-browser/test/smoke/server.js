@@ -1,0 +1,128 @@
+/*
+ * Copyright Elasticsearch B.V. and contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// NOTE: we get the @types/node here because of transitive deps
+// @opentelemetry/exporter-*-otlp-http
+//  -> @opentelemetry/otlp-transformer
+//      -> protobufjs
+//          -> @types/node
+// it's okay for now but wee need to add a 3-slash reference once this
+// transitive deps are resolved
+
+import {createReadStream, lstatSync, readFileSync} from 'fs';
+import {createServer} from 'http';
+
+const server = createServer((req, res) => {
+    // sanitize the path
+    const url = new URL(`http://localhost${req.url}`);
+
+    // this is for the ping that playwright does before testing
+    if (url.pathname === '/') {
+        res.writeHead(200, 'OK');
+        res.end('Hello World!!!');
+        return;
+    }
+
+    const fileUrl = new URL(`.${url.pathname}`, import.meta.url);
+    const lstat = lstatSync(fileUrl, {throwIfNoEntry: false});
+
+    if (lstat && lstat.isFile()) {
+        // Assets are meant to be only HTML pages but we could allow others
+        if (fileUrl.pathname.endsWith('.html')) {
+            const origHtml = readFileSync(fileUrl, {encoding: 'utf-8'});
+            const config = url.searchParams.get('config') || '{}';
+            const jsSync = url.searchParams.get('sync') === 'true';
+
+            // inject the EDOT with config
+            res.end(
+                injectSdk(
+                    origHtml,
+                    JSON.parse(decodeURIComponent(config)),
+                    jsSync
+                )
+            );
+            return;
+        }
+
+        // For the rest just pipe
+        const fileStream = createReadStream(fileUrl);
+        if (fileUrl.pathname.endsWith('.js')) {
+            res.setHeader('content-type', 'application/javascript');
+        } else if (fileUrl.pathname.endsWith('.css')) {
+            res.setHeader('content-type', 'text/css');
+        }
+        fileStream.pipe(res);
+    } else {
+        // sanitize the path
+        const url = new URL(`http://localhost${req.url}`);
+        const [_, firstSegment, secondSegment] = url.pathname.split('/');
+
+        // anythign starting with "/v1/*" will be dumped here
+        // to show the traces, metrics & logs exports
+        if (firstSegment === 'v1') {
+            const signal = secondSegment;
+            const chunks = [];
+            req.on('data', (chunk) => chunks.push(chunk));
+            req.on('end', () => {
+                try {
+                    const text = Buffer.concat(chunks).toString('utf-8');
+                    const pretty = JSON.stringify(JSON.parse(text), null, 4);
+                    // TODO: offer summary option ???
+                    console.log(`Data in ${signal} => ${pretty}`);
+                } catch (error) {
+                    console.log(`Error in ${signal} => ${error}`);
+                }
+            });
+            res.writeHead(200, 'OK', {'content-type': 'application/json'});
+            res.end(JSON.stringify({ok: 1}));
+            return;
+        }
+
+        // /echo — echoes the request body back as JSON (used by network-advanced tests)
+        if (firstSegment === 'echo') {
+            const chunks = [];
+            req.on('data', (chunk) => chunks.push(chunk));
+            req.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf-8');
+                res.writeHead(200, 'OK', {'content-type': 'application/json'});
+                res.end(JSON.stringify({echo: body}));
+            });
+            return;
+        }
+
+        // Not found
+        res.writeHead(404, 'Not Found');
+        res.end();
+    }
+});
+
+server.listen(process.env.PORT || 3000);
+console.log(`server listening to http://localhost:${server.address().port}`);
+
+// -- helper functions
+
+function injectSdk(html, config, jsSync) {
+    const placeholder = '<!-- EDOT_PLACEHOLDER (DO NOT REMOVE)-->';
+    const codeAsync = `
+        <script>
+        // Same pattern as https://www.elastic.co/docs/reference/apm/agents/rum-js/install-agent#_asynchronous_non_blocking_pattern
+        ;(function(d, s, c) {
+            var j = d.createElement(s),
+                t = d.getElementsByTagName(s)[0];
+            j.src = '/assets/elastic-otel-browser.min.js';
+            j.onload = function() { globalThis.edotBrowser = startBrowserSdk(c); };
+            t.parentNode.insertBefore(j, t);
+        })(document, 'script', ${JSON.stringify(config)})
+        </script>
+    `;
+    const codeSync = `
+        <script src="/assets/elastic-otel-browser.min.js"></script>
+        <script>
+            globalThis.edotBrowser = startBrowserSdk(${JSON.stringify(config)});
+        </script>
+    `;
+
+    return html.replace(placeholder, jsSync ? codeSync : codeAsync);
+}

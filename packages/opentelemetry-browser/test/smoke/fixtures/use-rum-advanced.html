@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>RUM advanced network smoke test</title></head>
+<body>
+<!-- RUM bundle with advancedNetworkCapture enabled -->
+<script src="/assets/elastic-otel-browser-rum.min.js"></script>
+<script>
+globalThis.edotBrowser = startBrowserSdkWithReplay({
+    serviceName: 'smoke-test-app-advanced',
+    otlpEndpoint: 'http://localhost:3099',
+    logLevel: 'debug',
+    advancedNetworkCapture: true,
+    replay: {samplingRate: 0},
+});
+window.__rumSdk = globalThis.edotBrowser;
+</script>
+<!-- NOTE: EDOT_PLACEHOLDER intentionally omitted — see use-rum.html for explanation -->
+
+<button id="btn-post" onclick="fetch('/echo',{method:'POST',body:JSON.stringify({item:'book',qty:2}),headers:{'content-type':'application/json'}})">POST with body</button>
+<button id="btn-sensitive" onclick="fetch('/echo',{method:'POST',body:JSON.stringify({password:'s3cr3t',card:'4111111111111111'}),headers:{'content-type':'application/json'}})">POST PII (should be redacted)</button>
+</body>
+</html>

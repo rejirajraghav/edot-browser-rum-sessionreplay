@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>RUM smoke test</title></head>
+<body>
+<!-- Load the RUM bundle (includes everything — base SDK + replay extension) -->
+<script src="/assets/elastic-otel-browser-rum.min.js"></script>
+<script>
+// Initialise with startBrowserSdkWithReplay, expose as edotBrowser for test-utils forceFlush
+globalThis.edotBrowser = startBrowserSdkWithReplay({
+    serviceName: 'smoke-test-app',
+    otlpEndpoint: 'http://localhost:3099',
+    logLevel: 'debug',
+    replay: {
+        samplingRate: 100,
+        errorSamplingRate: 100,
+        privacy: {maskAllInputs: true},
+    },
+});
+window.__rumSdk = globalThis.edotBrowser;
+</script>
+<!-- NOTE: EDOT_PLACEHOLDER intentionally omitted — the base SDK injection
+     creates a second FetchInstrumentation wrapper that generates duplicate
+     spans and overwrites globalThis.edotBrowser, breaking RUM smoke tests. -->
+
+<button id="btn-click">trigger click</button>
+<button id="btn-error" onclick="console.error('test')">console error</button>
+<button id="btn-fetch" onclick="fetch('/api')">fetch</button>
+<button id="btn-nav" onclick="history.pushState({}, '', '/new-page')">spa nav</button>
+<button id="btn-user" onclick="window.__rumSdk && window.__rumSdk.setUser({id:'u1',email:'u1@test.com',name:'User One'})">set user</button>
+</body>
+</html>

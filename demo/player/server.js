@@ -1,0 +1,481 @@
+// Session Replay Player — API server
+// Queries Elastic OTel indices for session data and replay events
+import express from 'express';
+import {Client} from '@elastic/elasticsearch';
+import {fileURLToPath} from 'url';
+import {dirname, join} from 'path';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const app = express();
+const PORT = process.env.PORT || 3003;
+
+// Field names in traces-generic.otel-default / logs-generic.otel-default
+// (EDOT elasticsearch exporter with mapping.mode: otel)
+const SESSION_FIELD  = 'resource.attributes.rum.sessionId';
+const SERVICE_FIELD  = 'resource.attributes.service.name';
+const SERVICE_FILTER = 'elasticshop-frontend';
+
+// Traces and logs both go to *-generic.otel-default with mapping.mode: otel
+const TRACES_INDEX = 'traces-generic.otel-default';
+const LOGS_INDEX   = 'logs-generic.otel-default';
+const REPLAY_INDEX = 'logs-rum.replay-default';
+
+const ES_HOST = (process.env.ES_HOST || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
+const ES_KEY  = process.env.ES_KEY || '';
+
+if (!ES_HOST) {
+    console.error('ERROR: ES_HOST env var is not set. Player cannot connect to Elasticsearch.');
+    process.exit(1);
+}
+
+const esClient = new Client({
+    node: `https://${ES_HOST}`,
+    auth: {apiKey: ES_KEY},
+});
+
+app.use(express.json());
+app.use(express.static(join(__dirname, 'public')));
+
+// ── API: list sessions ──────────────────────────────────────────────────────
+app.get('/api/sessions', async (req, res) => {
+    try {
+        const {from = 'now-24h', size = 25} = req.query;
+
+        const result = await esClient.search({
+            index: `${TRACES_INDEX},${LOGS_INDEX}`,
+            ignore_unavailable: true,
+            body: {
+                size: 0,
+                query: {
+                    bool: {
+                        must: [
+                            {term: {[SERVICE_FIELD]: SERVICE_FILTER}},
+                            {exists: {field: SESSION_FIELD}},
+                            {range: {'@timestamp': {gte: from}}},
+                        ],
+                    },
+                },
+                aggs: {
+                    sessions: {
+                        terms: {field: SESSION_FIELD, size: Math.min(Number(size), 25)},
+                        aggs: {
+                            start_time: {min: {field: '@timestamp'}},
+                            end_time:   {max: {field: '@timestamp'}},
+                            user_id:    {terms: {field: 'attributes.user.id',    size: 1}},
+                            user_email: {terms: {field: 'attributes.user.email', size: 1}},
+                            user_name:  {terms: {field: 'attributes.user.name',  size: 1}},
+                            pages: {
+                                terms: {
+                                    field: 'resource.attributes.url.full',
+                                    size: 30,
+                                },
+                            },
+                            error_count: {
+                                filter: {
+                                    bool: {
+                                        should: [
+                                            {term:  {'attributes.event.outcome': 'failure'}},
+                                            {term:  {'attributes.log.level': 'ERROR'}},
+                                            {range: {'attributes.event.severity': {gte: 17}}},
+                                        ],
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        });
+
+        const buckets = result.aggregations?.sessions?.buckets ?? [];
+
+        // Check which sessions have replay events in logs-rum.replay-default
+        const sessionIds = buckets.map((b) => b.key);
+        let replaySet = new Set();
+        if (sessionIds.length > 0) {
+            try {
+                const replayCheck = await esClient.search({
+                    index: REPLAY_INDEX,
+                    ignore_unavailable: true,
+                    body: {
+                        size: 0,
+                        query: {
+                            bool: {
+                                should: sessionIds.map((id) => ({
+                                    bool: {
+                                        should: [
+                                            {term: {'attributes.rum.sessionId': id}},
+                                            {term: {'attributes.session.id': id}},
+                                        ],
+                                    },
+                                })),
+                                minimum_should_match: 1,
+                            },
+                        },
+                        aggs: {
+                            by_session: {
+                                terms: {
+                                    script: {
+                                        source: "def v = doc['attributes.rum.sessionId']; if (v != null && v.size() > 0) return v.value; def v2 = doc['attributes.session.id']; if (v2 != null && v2.size() > 0) return v2.value; return ''",
+                                    },
+                                    size: 200,
+                                },
+                            },
+                        },
+                    },
+                });
+                (replayCheck.aggregations?.by_session?.buckets ?? []).forEach((b) => {
+                    if (b.key) replaySet.add(b.key);
+                });
+            } catch (_) {/* replay index may not exist yet */}
+        }
+
+        const sessions = buckets.map((b) => ({
+            sessionId:  b.key,
+            startTime:  b.start_time.value_as_string || new Date(b.start_time.value).toISOString(),
+            endTime:    b.end_time.value_as_string   || new Date(b.end_time.value).toISOString(),
+            userId:     b.user_id.buckets[0]?.key    || null,
+            userEmail:  b.user_email.buckets[0]?.key || null,
+            userName:   b.user_name.buckets[0]?.key  || null,
+            pages:      b.pages.buckets.map((p) => p.key),
+            errorCount: b.error_count.doc_count,
+            hasReplay:  replaySet.has(b.key),
+            eventCount: b.doc_count,
+        })).sort((a, b) => new Date(b.startTime) - new Date(a.startTime));
+
+        res.json({sessions, total: sessions.length});
+    } catch (err) {
+        console.error('GET /api/sessions error:', err.message);
+        res.status(500).json({error: err.message});
+    }
+});
+
+// ── API: session detail ──────────────────────────────────────────────────────
+app.get('/api/sessions/:sessionId', async (req, res) => {
+    const {sessionId} = req.params;
+    try {
+        const sessionFilter = {term: {[SESSION_FIELD]: sessionId}};
+
+        const [tracesRes, errorsRes, pagesRes, backendRes] = await Promise.all([
+            // Frontend spans
+            esClient.search({
+                index: TRACES_INDEX,
+                ignore_unavailable: true,
+                body: {
+                    size: 500,
+                    query: {bool: {must: [sessionFilter, {term: {[SERVICE_FIELD]: SERVICE_FILTER}}]}},
+                    sort: [{'@timestamp': 'asc'}],
+                    _source: ['@timestamp', 'name', 'kind', 'duration',
+                              'attributes.event.outcome', 'attributes.transaction.duration.us',
+                              'resource.attributes.url.full', 'attributes.http.response.status_code',
+                              'trace.id', 'span.id', 'parent.span.id'],
+                },
+            }),
+            // Errors — from both traces (event.outcome=failure) and logs (console errors)
+            esClient.search({
+                index: `${TRACES_INDEX},${LOGS_INDEX}`,
+                ignore_unavailable: true,
+                body: {
+                    size: 200,
+                    query: {
+                        bool: {
+                            must: [sessionFilter],
+                            should: [
+                                {term:  {'scope.name': 'elastic.rum.console'}},
+                                {term:  {'attributes.event.outcome': 'failure'}},
+                                {term:  {'attributes.log.level': 'ERROR'}},
+                                {range: {'attributes.severity_number': {gte: 17}}},
+                                {range: {'attributes.event.severity':  {gte: 17}}},
+                            ],
+                            minimum_should_match: 1,
+                        },
+                    },
+                    sort: [{'@timestamp': 'asc'}],
+                    _source: ['@timestamp', 'body', 'name', 'scope.name',
+                              'attributes.severity_number', 'attributes.event.outcome',
+                              'attributes.exception.message', 'attributes.error.message',
+                              'resource.attributes.url.full', 'attributes.http.url'],
+                },
+            }),
+            // Page navigations (route_change spans)
+            esClient.search({
+                index: TRACES_INDEX,
+                ignore_unavailable: true,
+                body: {
+                    size: 200,
+                    query: {
+                        bool: {
+                            must: [
+                                sessionFilter,
+                                {term: {'name': 'navigation.route_change'}},
+                            ],
+                        },
+                    },
+                    sort: [{'@timestamp': 'asc'}],
+                    _source: ['@timestamp', 'resource.attributes.url.full',
+                              'attributes.page.url.path', 'attributes.navigation.type'],
+                },
+            }),
+            // Backend traces (catalog-service, orders-service)
+            esClient.search({
+                index: TRACES_INDEX,
+                ignore_unavailable: true,
+                body: {
+                    size: 200,
+                    query: {
+                        bool: {
+                            must: [sessionFilter],
+                            must_not: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}],
+                        },
+                    },
+                    sort: [{'@timestamp': 'asc'}],
+                    _source: ['@timestamp', 'name', 'resource.attributes.service.name',
+                              'attributes.event.outcome', 'duration', 'trace.id'],
+                },
+            }),
+        ]);
+
+        res.json({
+            sessionId,
+            traces:   tracesRes.hits.hits.map((h) => h._source),
+            errors:   errorsRes.hits.hits.map((h) => h._source),
+            pages:    pagesRes.hits.hits.map((h) => h._source),
+            backend:  backendRes.hits.hits.map((h) => h._source),
+        });
+    } catch (err) {
+        console.error('GET /api/sessions/:id error:', err.message);
+        res.status(500).json({error: err.message});
+    }
+});
+
+// ── API: replay events ───────────────────────────────────────────────────────
+app.get('/api/sessions/:sessionId/replay', async (req, res) => {
+    const {sessionId} = req.params;
+    try {
+        // Session ID stored as attributes.rum.sessionId (from replay.js emit)
+        // or attributes.session.id (legacy/other apps)
+        const result = await esClient.search({
+            index: REPLAY_INDEX,
+            ignore_unavailable: true,
+            body: {
+                size: 10000,
+                query: {
+                    bool: {
+                        should: [
+                            {term: {'attributes.rum.sessionId': sessionId}},
+                            {term: {'attributes.session.id': sessionId}},
+                            // Legacy format from older SDK versions
+                            {term: {'attributes.rum.session.id': sessionId}},
+                        ],
+                        minimum_should_match: 1,
+                    },
+                },
+                sort: [
+                    {'attributes.rr-web.event': 'asc'},
+                    {'attributes.rr-web.chunk': 'asc'},
+                ],
+                _source: ['body', 'attributes', '@timestamp'],
+            },
+        });
+
+        // Re-assemble chunks
+        const chunks = new Map();
+        for (const hit of result.hits.hits) {
+            const src = hit._source;
+            const attrs = src.attributes || {};
+
+            // Support both nested (otel mode) and flat attribute formats
+            const rrweb = attrs['rr-web'] || {};
+            const key   = rrweb.event   ?? attrs['rr-web.event'];
+            const chunk = rrweb.chunk   ?? attrs['rr-web.chunk']        ?? 1;
+            const total = rrweb['total-chunks'] ?? attrs['rr-web.total-chunks'] ?? 1;
+            const rrwebMeta = attrs.rrweb || {};
+            const type  = rrwebMeta.type ?? attrs['rrweb.type'];
+
+            if (key == null) continue;
+            if (!chunks.has(key)) {
+                chunks.set(key, {total, parts: [], type, ts: src['@timestamp']});
+            }
+            const entry = chunks.get(key);
+            // body may be {text: '...'} or a plain string
+            const bodyText = typeof src.body === 'object' ? src.body.text : src.body;
+            entry.parts[(chunk - 1)] = bodyText;
+        }
+
+        const events = [];
+        for (const [, entry] of [...chunks.entries()].sort((a, b) => a[0] - b[0])) {
+            const filled = entry.parts.filter(Boolean);
+            if (filled.length === entry.total) {
+                try { events.push(JSON.parse(filled.join(''))); } catch (_) {}
+            }
+        }
+
+        res.json({events, total: events.length});
+    } catch (err) {
+        console.error('GET /api/sessions/:id/replay error:', err.message);
+        res.status(500).json({error: err.message});
+    }
+});
+
+// ── API: analytics ────────────────────────────────────────────────────────────
+app.get('/api/analytics', async (req, res) => {
+    const {from = 'now-24h'} = req.query;
+    const METRICS_INDEX = 'metrics-generic.otel-default';
+    const frontendFilter = {bool: {must: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}, {range: {'@timestamp': {gte: from}}}]}};
+    const vitalsFilter   = {bool: {must: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}, {term: {'scope.name': '@opentelemetry/instrumentation-web-vitals'}}, {range: {'@timestamp': {gte: from}}}]}};
+
+    try {
+        const [tracesRes, errorsRes, replayRes, metricsRes, vitalsRes, pageViewRes] = await Promise.all([
+            // Traces overview
+            esClient.search({
+                index: TRACES_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: frontendFilter,
+                    aggs: {
+                        total_sessions: {cardinality: {field: SESSION_FIELD}},
+                        by_hour: {
+                            date_histogram: {field: '@timestamp', calendar_interval: 'hour'},
+                            aggs: {sessions: {cardinality: {field: SESSION_FIELD}}},
+                        },
+                        by_service: {terms: {field: 'resource.attributes.service.name', size: 10}},
+                        errors: {
+                            filter: {term: {'attributes.event.outcome': 'failure'}},
+                            aggs: {by_hour: {date_histogram: {field: '@timestamp', calendar_interval: 'hour'}}},
+                        },
+                    },
+                },
+            }),
+            // Console logs / errors
+            esClient.search({
+                index: LOGS_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: {bool: {must: [{range: {'@timestamp': {gte: from}}}], should: [{term: {'scope.name': 'elastic.rum.console'}}, {range: {'attributes.severity_number': {gte: 13}}}], minimum_should_match: 1}},
+                    aggs: {
+                        by_severity: {terms: {field: 'attributes.severity_number', size: 5}},
+                        by_hour: {date_histogram: {field: '@timestamp', calendar_interval: 'hour'}},
+                    },
+                },
+            }),
+            // Replay events
+            esClient.search({
+                index: REPLAY_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: {range: {'@timestamp': {gte: from}}},
+                    aggs: {
+                        by_type: {terms: {field: 'attributes.rrweb.type', size: 10}},
+                        total_sessions: {cardinality: {script: {source: "def v = doc['attributes.rum.sessionId']; if(v!=null&&v.size()>0) return v.value; return ''"}}},
+                    },
+                },
+            }),
+            // Custom counters from metrics-generic.otel-default
+            esClient.search({
+                index: METRICS_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: {bool: {must: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}, {range: {'@timestamp': {gte: from}}}]}},
+                    aggs: {
+                        orders_placed:  {filter: {exists: {field: 'metrics.orders\\.placed'}},  aggs: {total: {sum: {field: 'metrics.orders\\.placed'}}}},
+                        demo_clicks:    {filter: {exists: {field: 'metrics.demo\\.clicks'}},    aggs: {total: {sum: {field: 'metrics.demo\\.clicks'}}}},
+                        demo_resp_time: {filter: {exists: {field: 'metrics.demo\\.response_time'}}, aggs: {avg: {avg: {field: 'metrics.demo\\.response_time'}}, p95: {percentiles: {field: 'metrics.demo\\.response_time', percents: [95]}}}},
+                    },
+                },
+            }).catch(() => null),
+            // Web Vitals from logs-generic.otel-default (WebVitalsInstrumentation emits as logs)
+            esClient.search({
+                index: LOGS_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: vitalsFilter,
+                    aggs: {
+                        lcp:  {filter: {term: {'attributes.browser.web_vital.name': 'lcp'}},  aggs: {p: {percentiles: {field: 'attributes.browser.web_vital.value', percents: [50,75,95]}}, count: {value_count: {field: 'attributes.browser.web_vital.value'}}}},
+                        fcp:  {filter: {term: {'attributes.browser.web_vital.name': 'fcp'}},  aggs: {p: {percentiles: {field: 'attributes.browser.web_vital.value', percents: [50,75,95]}}, count: {value_count: {field: 'attributes.browser.web_vital.value'}}}},
+                        cls:  {filter: {term: {'attributes.browser.web_vital.name': 'cls'}},  aggs: {p: {percentiles: {field: 'attributes.browser.web_vital.value', percents: [50,75,95]}}, count: {value_count: {field: 'attributes.browser.web_vital.value'}}}},
+                        inp:  {filter: {term: {'attributes.browser.web_vital.name': 'inp'}},  aggs: {p: {percentiles: {field: 'attributes.browser.web_vital.value', percents: [50,75,95]}}, count: {value_count: {field: 'attributes.browser.web_vital.value'}}}},
+                        ttfb: {filter: {term: {'attributes.browser.web_vital.name': 'ttfb'}}, aggs: {p: {percentiles: {field: 'attributes.browser.web_vital.value', percents: [50,75,95]}}, count: {value_count: {field: 'attributes.browser.web_vital.value'}}}},
+                    },
+                },
+            }).catch(() => null),
+            // Page views by route (action spans named page.view)
+            esClient.search({
+                index: TRACES_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: {bool: {must: [frontendFilter, {term: {name: 'page.view'}}]}},
+                    aggs: {
+                        by_page: {terms: {field: 'attributes.page\\.name', size: 20}},
+                        by_hour: {date_histogram: {field: '@timestamp', calendar_interval: 'hour'}},
+                    },
+                },
+            }).catch(() => null),
+        ]);
+
+        // Helper: extract percentile from a filter agg bucket (web vitals are logs, no avg needed)
+        function _vitals(agg) {
+            if (!agg || !agg.count || agg.count.value === 0) return null;
+            const p = agg.p?.values || {};
+            const round = (v, decimals = 1) => v != null && isFinite(v) ? Math.round(v * Math.pow(10, decimals)) / Math.pow(10, decimals) : null;
+            return {
+                count: agg.count.value,
+                p50:   round(p['50.0']),
+                p75:   round(p['75.0']),
+                p95:   round(p['95.0']),
+            };
+        }
+
+        const maggs  = metricsRes?.aggregations  || {};
+        const vaggs  = vitalsRes?.aggregations   || {};
+        const paggs  = pageViewRes?.aggregations || {};
+
+        res.json({
+            traces: {
+                total:    tracesRes.hits.total?.value || 0,
+                sessions: tracesRes.aggregations?.total_sessions?.value || 0,
+                byHour:   (tracesRes.aggregations?.by_hour?.buckets || []).map((b) => ({ts: b.key_as_string, count: b.doc_count, sessions: b.sessions?.value || 0})),
+                byService:(tracesRes.aggregations?.by_service?.buckets || []).map((b) => ({name: b.key, count: b.doc_count})),
+                errors: {
+                    total:  tracesRes.aggregations?.errors?.doc_count || 0,
+                    byHour: (tracesRes.aggregations?.errors?.by_hour?.buckets || []).map((b) => ({ts: b.key_as_string, count: b.doc_count})),
+                },
+            },
+            logs: {
+                total:      errorsRes.hits.total?.value || 0,
+                bySeverity: (errorsRes.aggregations?.by_severity?.buckets || []).map((b) => ({severity: b.key, count: b.doc_count})),
+                byHour:     (errorsRes.aggregations?.by_hour?.buckets || []).map((b) => ({ts: b.key_as_string, count: b.doc_count})),
+            },
+            replay: {
+                total:    replayRes.hits.total?.value || 0,
+                sessions: replayRes.aggregations?.total_sessions?.value || 0,
+                byType:   (replayRes.aggregations?.by_type?.buckets || []).map((b) => ({type: b.key, count: b.doc_count})),
+            },
+            webVitals: {
+                lcp:  _vitals(vaggs.lcp),
+                fcp:  _vitals(vaggs.fcp),
+                cls:  _vitals(vaggs.cls),
+                inp:  _vitals(vaggs.inp),
+                ttfb: _vitals(vaggs.ttfb),
+            },
+            customMetrics: {
+                ordersPlaced:  maggs.orders_placed?.total?.value  ?? null,
+                demoClicks:    maggs.demo_clicks?.total?.value    ?? null,
+                demoRespTimeAvg: maggs.demo_resp_time?.avg?.value != null ? Math.round(maggs.demo_resp_time.avg.value) : null,
+                demoRespTimeP95: maggs.demo_resp_time?.p95?.values?.['95.0'] != null ? Math.round(maggs.demo_resp_time.p95.values['95.0']) : null,
+            },
+            pageViews: {
+                total:  pageViewRes?.hits?.total?.value || 0,
+                byPage: (paggs.by_page?.buckets || []).map((b) => ({page: b.key, count: b.doc_count})),
+                byHour: (paggs.by_hour?.buckets  || []).map((b) => ({ts: b.key_as_string, count: b.doc_count})),
+            },
+        });
+    } catch (err) {
+        console.error('GET /api/analytics error:', err.message);
+        res.status(500).json({error: err.message});
+    }
+});
+
+// SPA fallback
+app.get('*', (_, res) => res.sendFile(join(__dirname, 'public/index.html')));
+
+app.listen(PORT, () => console.log(`Player on :${PORT}`));

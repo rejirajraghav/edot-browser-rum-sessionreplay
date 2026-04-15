@@ -1,0 +1,91 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "0.0.0.0:4318"
+        cors:
+          allowed_origins:
+            - "http://localhost:*"
+            - "https://*"
+          allowed_headers:
+            - "Content-Type"
+          max_age: 7200
+
+processors:
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: "demo"
+        action: upsert
+
+# routing connector — splits log stream by elastic.rum.log.type attribute
+# replay logs get attribute "replay" set by replay.js; everything else is default
+connectors:
+  routing:
+    default_pipelines: [logs/default]
+    table:
+      - statement: route() where attributes["elastic.rum.log.type"] == "replay"
+        pipelines: [logs/replay]
+
+exporters:
+  # All standard telemetry — traces, metrics, logs
+  otlphttp/elastic:
+    endpoint: "${ELASTIC_APM_ENDPOINT}"
+    headers:
+      Authorization: "ApiKey ${ELASTIC_API_KEY}"
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 120s
+
+  # Session replay only → logs-rum.replay-default
+  otlphttp/elastic_replay:
+    endpoint: "${ELASTIC_APM_ENDPOINT}"
+    headers:
+      Authorization: "ApiKey ${ELASTIC_API_KEY}"
+      X-Elastic-Dataset: "rum.replay"
+      X-Elastic-Namespace: "default"
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 120s
+
+service:
+  pipelines:
+    traces:
+      receivers:  [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters:  [otlphttp/elastic]
+
+    metrics:
+      receivers:  [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters:  [otlphttp/elastic]
+
+    # All logs enter here; routing connector splits by elastic.rum.log.type
+    logs:
+      receivers:  [otlp]
+      processors: [memory_limiter, resource]
+      exporters:  [routing]
+
+    logs/default:
+      receivers:  [routing]
+      processors: [batch]
+      exporters:  [otlphttp/elastic]
+
+    logs/replay:
+      receivers:  [routing]
+      processors: [batch]
+      exporters:  [otlphttp/elastic_replay]

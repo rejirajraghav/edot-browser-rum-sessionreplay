@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>RUM configurable smoke test</title></head>
+<body>
+<!-- RUM bundle — config injected via URL ?cfg=<JSON> query param -->
+<script src="/assets/elastic-otel-browser-rum.min.js"></script>
+<script>
+// Parse cfg= query param so tests can override any config key.
+// Merged over sensible defaults so tests only need to specify what they need.
+var _cfgParam = {};
+try {
+    var _raw = new URLSearchParams(window.location.search).get('cfg');
+    if (_raw) _cfgParam = JSON.parse(decodeURIComponent(_raw));
+} catch (_) {}
+
+var _cfg = Object.assign({
+    serviceName: 'smoke-cfg-app',
+    otlpEndpoint: 'http://localhost:3099',
+    logLevel: 'debug',
+    replay: {samplingRate: 100, errorSamplingRate: 100},
+}, _cfgParam);
+
+// Deep-merge replay sub-object so individual replay keys can be overridden
+if (_cfgParam.replay) {
+    _cfg.replay = Object.assign(
+        {samplingRate: 100, errorSamplingRate: 100},
+        _cfgParam.replay
+    );
+    if (_cfgParam.replay.privacy) {
+        _cfg.replay.privacy = _cfgParam.replay.privacy;
+    }
+    if (_cfgParam.replay.quality) {
+        _cfg.replay.quality = _cfgParam.replay.quality;
+    }
+}
+
+globalThis.edotBrowser = startBrowserSdkWithReplay(_cfg);
+window.__rumSdk = globalThis.edotBrowser;
+</script>
+
+<button id="btn-click">trigger click</button>
+<button id="btn-fetch" onclick="fetch('/api')">fetch</button>
+<button id="btn-ignored" onclick="fetch('/ignored-path')">fetch ignored</button>
+<button id="btn-error" onclick="throw new Error('test-error')">throw error</button>
+<button id="btn-nav" onclick="history.pushState({}, '', '/new-page')">spa nav</button>
+<input id="inp-text" type="text" placeholder="type here" />
+<input id="inp-pass" type="password" placeholder="password" />
+</body>
+</html>
