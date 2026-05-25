@@ -141,6 +141,47 @@ Credentials are in `demo/.env` — **never commit this file**.
 
 ---
 
+## Local Dev Stack (Elasticsearch + Kibana)
+
+For session replay testing, a local Elasticsearch container and a locally-cloned Kibana
+dev server are used. **Do not recreate these — they already exist with data.**
+
+### Elasticsearch (Docker)
+
+Container name: `elasticsearch-local` — image `9.4.0`, data persisted in Docker volume.
+
+```bash
+docker start elasticsearch-local      # start (keeps existing data)
+docker stop elasticsearch-local       # stop
+curl http://localhost:9200/_cluster/health   # verify (expect green/yellow)
+```
+
+### Kibana (local dev server)
+
+Full Kibana source at `../kibana-rum-plugin/kibana/` (v9.5.0).
+The RUM session replay plugin is installed there.
+Kibana requires **Node.js v24.14.1** but v24.15.0 also works with the env var below.
+Node binary location: `/opt/homebrew/Cellar/node@24/24.15.0/bin/node`
+
+```bash
+cd /Users/rajirajnoonhiyil/Documents/MyArea/sessionReplay-Updated/kibana-rum-plugin/kibana
+UNSAFE_DISABLE_NODE_VERSION_VALIDATION=true \
+  /opt/homebrew/Cellar/node@24/24.15.0/bin/node scripts/kibana --dev \
+  > /tmp/kibana-dev.log 2>&1 &
+```
+
+Kibana starts with a random basepath in dev mode — check the log for the URL:
+```bash
+grep "basepath proxy server running" /tmp/kibana-dev.log
+# Example output: basepath proxy server running at http://localhost:5601/meu
+```
+
+Access Kibana at `http://localhost:5601/<basepath>` (basepath changes each restart).
+
+**`node_modules` are already installed** — do not run `yarn install` again.
+
+---
+
 ## What Is NOT Yet Built (future work)
 
 | Feature | Priority | Notes |
