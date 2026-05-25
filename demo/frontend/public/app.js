@@ -49,6 +49,7 @@ let currentUser = null;
 // ── 4. Router ─────────────────────────────────────────────────────────────────
 const ROUTES = {
     '/':         renderHome,
+    '/home':     renderHome,
     '/products': renderProducts,
     '/cart':     renderCart,
     '/orders':   renderOrders,
@@ -63,7 +64,13 @@ function navigate(path) {
 window.navigate = navigate;
 
 function render() {
-    const path = window.location.pathname;
+    let path = window.location.pathname;
+    // Redirect bare '/' to '/home' so the initial load emits a route_change span
+    // with a real path, making the user journey diagram correctly show home on the left.
+    if (path === '/') {
+        history.replaceState({}, '', '/home');
+        path = '/home';
+    }
     (ROUTES[path] || renderHome)();
     updateCartBadge();
     updateNavUser();

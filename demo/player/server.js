@@ -39,7 +39,8 @@ app.use(express.static(join(__dirname, 'public')));
 // ── API: list sessions ──────────────────────────────────────────────────────
 app.get('/api/sessions', async (req, res) => {
     try {
-        const {from = 'now-24h', size = 25} = req.query;
+        const {from = 'now-24h', size = 25, service} = req.query;
+        const svcFilter = service || SERVICE_FILTER;
 
         const result = await esClient.search({
             index: `${TRACES_INDEX},${LOGS_INDEX}`,
@@ -49,7 +50,7 @@ app.get('/api/sessions', async (req, res) => {
                 query: {
                     bool: {
                         must: [
-                            {term: {[SERVICE_FIELD]: SERVICE_FILTER}},
+                            {term: {[SERVICE_FIELD]: svcFilter}},
                             {exists: {field: SESSION_FIELD}},
                             {range: {'@timestamp': {gte: from}}},
                         ],
@@ -57,7 +58,7 @@ app.get('/api/sessions', async (req, res) => {
                 },
                 aggs: {
                     sessions: {
-                        terms: {field: SESSION_FIELD, size: Math.min(Number(size), 25)},
+                        terms: {field: SESSION_FIELD, size: Math.min(Number(size), 25), order: {'start_time': 'desc'}},
                         aggs: {
                             start_time: {min: {field: '@timestamp'}},
                             end_time:   {max: {field: '@timestamp'}},
@@ -213,7 +214,8 @@ app.get('/api/sessions/:sessionId', async (req, res) => {
                     },
                     sort: [{'@timestamp': 'asc'}],
                     _source: ['@timestamp', 'resource.attributes.url.full',
-                              'attributes.page.url.path', 'attributes.navigation.type'],
+                              'attributes.page.url.path', 'attributes.navigation.type',
+                              'attributes.navigation.previous_url'],
                 },
             }),
             // Backend traces (catalog-service, orders-service)
@@ -319,10 +321,11 @@ app.get('/api/sessions/:sessionId/replay', async (req, res) => {
 
 // ── API: analytics ────────────────────────────────────────────────────────────
 app.get('/api/analytics', async (req, res) => {
-    const {from = 'now-24h'} = req.query;
+    const {from = 'now-24h', service} = req.query;
+    const svcFilter = service || SERVICE_FILTER;
     const METRICS_INDEX = 'metrics-generic.otel-default';
-    const frontendFilter = {bool: {must: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}, {range: {'@timestamp': {gte: from}}}]}};
-    const vitalsFilter   = {bool: {must: [{term: {[SERVICE_FIELD]: SERVICE_FILTER}}, {term: {'scope.name': '@opentelemetry/instrumentation-web-vitals'}}, {range: {'@timestamp': {gte: from}}}]}};
+    const frontendFilter = {bool: {must: [{term: {[SERVICE_FIELD]: svcFilter}}, {range: {'@timestamp': {gte: from}}}]}};
+    const vitalsFilter   = {bool: {must: [{term: {[SERVICE_FIELD]: svcFilter}}, {term: {'scope.name': '@opentelemetry/instrumentation-web-vitals'}}, {range: {'@timestamp': {gte: from}}}]}};
 
     try {
         const [tracesRes, errorsRes, replayRes, metricsRes, vitalsRes, pageViewRes] = await Promise.all([
@@ -473,6 +476,147 @@ app.get('/api/analytics', async (req, res) => {
         console.error('GET /api/analytics error:', err.message);
         res.status(500).json({error: err.message});
     }
+});
+
+// ── API: list available services (RUM-instrumented only) ─────────────────────
+app.get('/api/services', async (req, res) => {
+    try {
+        const r = await esClient.search({
+            index: `${TRACES_INDEX},${LOGS_INDEX}`, ignore_unavailable: true,
+            body: {
+                size: 0,
+                query: {
+                    bool: {
+                        must: [
+                            {exists: {field: SESSION_FIELD}},
+                            {range: {'@timestamp': {gte: 'now-7d'}}},
+                        ],
+                    },
+                },
+                aggs: {services: {terms: {field: SERVICE_FIELD, size: 50}}},
+            },
+        });
+        const services = (r.aggregations?.services?.buckets || []).map((b) => ({name: b.key, count: b.doc_count}));
+        res.json({services});
+    } catch (err) { res.status(500).json({error: err.message}); }
+});
+
+// Resolve a dotted-path attribute from an OTel ES document.
+// EDOT may store attributes as flat-dotted keys {'page.url.path': '/'} OR
+// as deeply nested objects {page: {url: {path: '/'}}}. Try both.
+function _attr(attrs, key) {
+    if (!attrs) return null;
+    if (attrs[key] != null) return attrs[key];
+    const parts = key.split('.');
+    let v = attrs;
+    for (const p of parts) {
+        if (v == null || typeof v !== 'object') return null;
+        v = v[p];
+    }
+    return v ?? null;
+}
+
+function _toPath(url) {
+    if (!url) return null;
+    try { return new URL(url, 'http://x').pathname.replace(/\/$/, '') || '/'; }
+    catch (_) { return url.startsWith('/') ? url.replace(/\/$/, '') || '/' : null; }
+}
+
+// ── API: user journey (page transition graph for Sankey) ──────────────────────
+app.get('/api/analytics/journey', async (req, res) => {
+    const {from = 'now-24h', service} = req.query;
+    const svcFilter = service || SERVICE_FILTER;
+    try {
+        const result = await esClient.search({
+            index: TRACES_INDEX, ignore_unavailable: true,
+            body: {
+                size: 1000,
+                query: {
+                    bool: {
+                        must: [
+                            {term: {[SERVICE_FIELD]: svcFilter}},
+                            {term: {name: 'navigation.route_change'}},
+                            {range: {'@timestamp': {gte: from}}},
+                        ],
+                    },
+                },
+                sort: [{'@timestamp': 'asc'}],
+                _source: true,
+            },
+        });
+
+        const visitCounts  = new Map();
+        const transitionCounts = new Map();
+        const entryPageCounts = new Map(); // pages with no previous_url = true session entry
+
+        for (const hit of result.hits.hits) {
+            const a = hit._source?.attributes || {};
+            const toPage   = _attr(a, 'page.url.path') || _toPath(_attr(a, 'page.url')) || null;
+            const fromPage = _toPath(_attr(a, 'navigation.previous_url'));
+            if (toPage)   visitCounts.set(toPage, (visitCounts.get(toPage) || 0) + 1);
+            if (fromPage) visitCounts.set(fromPage, visitCounts.get(fromPage) ?? 0);
+            if (fromPage && toPage && fromPage !== toPage) {
+                const key = `${fromPage}|||${toPage}`;
+                transitionCounts.set(key, (transitionCounts.get(key) || 0) + 1);
+            }
+            // No previous_url = user landed directly on this page (session start)
+            if (!fromPage && toPage) {
+                entryPageCounts.set(toPage, (entryPageCounts.get(toPage) || 0) + 1);
+            }
+        }
+
+        const nodes = [...visitCounts.entries()].map(([id, visits]) => ({id, visits}));
+        const links = [...transitionCounts.entries()].map(([key, count]) => {
+            const [from, to] = key.split('|||');
+            return {from, to, count};
+        }).sort((a, b) => b.count - a.count);
+
+        // entryPages: sorted by frequency so the most common start page is first
+        const entryPages = [...entryPageCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .map(([id]) => id);
+
+        res.json({nodes, links, entryPages, totalNavigations: result.hits.total?.value || 0});
+    } catch (err) { console.error('journey error:', err.message); res.status(500).json({error: err.message}); }
+});
+
+// ── API: conversion funnel ────────────────────────────────────────────────────
+app.get('/api/analytics/funnel', async (req, res) => {
+    const {from = 'now-24h', service} = req.query;
+    const svcFilter = service || SERVICE_FILTER;
+    // '/' is the initial page load — no navigation.route_change span is emitted for it.
+    // Start the funnel from the first SPA route the user navigates to.
+    const steps = req.query.steps
+        ? req.query.steps.split(',').map((s) => s.trim()).filter(Boolean)
+        : ['/home', '/products', '/cart', '/checkout', '/orders'];
+    try {
+        const counts = await Promise.all(steps.map((step) =>
+            esClient.search({
+                index: TRACES_INDEX, ignore_unavailable: true,
+                body: {
+                    size: 0,
+                    query: {bool: {must: [{term: {[SERVICE_FIELD]: svcFilter}}, {term: {'attributes.page.url.path': step}}, {range: {'@timestamp': {gte: from}}}]}},
+                    aggs: {sessions: {cardinality: {field: SESSION_FIELD}}},
+                },
+            }).then((r) => r.aggregations?.sessions?.value || 0)
+        ));
+        // Find the first non-zero step as the funnel entry
+        const firstNonZero = counts.findIndex((c) => c > 0);
+        if (firstNonZero === -1) {
+            return res.json({funnel: [], totalEntries: 0});
+        }
+        const top = counts[firstNonZero];
+        res.json({
+            funnel: steps.map((step, i) => ({
+                step,
+                sessions:    counts[i],
+                pctOfTop:    Math.round((counts[i] / top) * 100),
+                pctOfPrev:   i === 0 ? 100 : counts[i - 1] > 0 ? Math.round((counts[i] / counts[i - 1]) * 100) : 0,
+                dropOff:     i === 0 ? 0 : Math.max(0, counts[i - 1] - counts[i]),
+            })),
+            totalEntries: top,
+        });
+    } catch (err) { console.error('funnel error:', err.message); res.status(500).json({error: err.message}); }
 });
 
 // SPA fallback

@@ -13,6 +13,9 @@ let _currentSpeed = 1;
 let _skipIdle = false;
 let _replayStart = 0;
 let _replayDur = 1;
+let _selectedService = '';   // '' = first available service
+let _services = [];
+let _journeyRoot = null;     // ReactDOM root for journey map — persists across refreshes
 
 // Dynamic page → colour mapping.
 // Built per-session from the actual page list so any app gets consistent,
@@ -73,7 +76,7 @@ function getRoute() {
 function navigate(hash) { window.location.hash = hash; }
 
 window.addEventListener('hashchange', render);
-window.addEventListener('load', render);
+window.addEventListener('load', () => { render(); loadServices(); });
 
 function render() {
     const r = getRoute();
@@ -81,6 +84,31 @@ function render() {
     else if (r.page === 'analytics') renderAnalyticsPage();
     else                        renderListPage();
 }
+
+async function loadServices() {
+    try {
+        const res = await fetch('/api/services');
+        const d = await res.json();
+        _services = (d.services || []).map(s => s.name);
+        if (_services.length > 0 && !_selectedService) _selectedService = _services[0];
+        _renderServiceSelector();
+    } catch (_) {}
+}
+
+function _renderServiceSelector() {
+    const sel = document.getElementById('service-selector');
+    if (!sel || _services.length === 0) return;
+    const current = _selectedService;
+    sel.innerHTML = _services.map(s =>
+        `<option value="${s}" ${s === current ? 'selected' : ''}>${s}</option>`
+    ).join('');
+    sel.value = current;
+}
+
+window._onServiceChange = (val) => {
+    _selectedService = val;
+    render();
+};
 
 // ── Header helper ─────────────────────────────────────────────────────────────
 function _header(active) {
@@ -90,6 +118,9 @@ function _header(active) {
             <a href="#/" class="${active==='list'?'active':''}">Sessions</a>
             <a href="#/analytics" class="${active==='analytics'?'active':''}">📊 Analytics</a>
             ${active==='player' ? `<a href="#/player" class="active">▶ Player</a>` : ''}
+            <select id="service-selector" onchange="window._onServiceChange(this.value)"
+                style="background:#1c2330;color:#e6edf3;border:1px solid rgba(255,255,255,.2);border-radius:4px;padding:.2rem .5rem;font-size:12px;cursor:pointer;margin-left:1rem">
+            </select>
         </nav>
     </div>`;
 }
@@ -121,7 +152,7 @@ async function loadSessions() {
     const from = document.getElementById('time-range')?.value || 'now-24h';
     document.getElementById('sessions-container').innerHTML = '<div class="loading">⏳ Loading…</div>';
     try {
-        const res  = await fetch(`/api/sessions?from=${encodeURIComponent(from)}&size=25`);
+        const res  = await fetch(`/api/sessions?from=${encodeURIComponent(from)}&size=25&service=${encodeURIComponent(_selectedService)}`);
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         _sessions = data.sessions || [];
@@ -655,7 +686,7 @@ async function loadAnalytics() {
     const from = document.getElementById('analytics-range')?.value || 'now-24h';
     document.getElementById('analytics-container').innerHTML = '<div class="loading">⏳ Loading…</div>';
     try {
-        const res  = await fetch(`/api/analytics?from=${encodeURIComponent(from)}`);
+        const res  = await fetch(`/api/analytics?from=${encodeURIComponent(from)}&service=${encodeURIComponent(_selectedService)}`);
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         renderAnalytics(data);
@@ -830,7 +861,283 @@ function renderAnalytics(data) {
             ${serviceChart}
             ${replayChart}
             ${logChart}
-        </div>`;
+        </div>
+        <div class="analytics-section-header">🗺️ User Journey Flow</div>
+        <div id="journey-section"><div class="loading">Loading journey…</div></div>
+        <div class="analytics-section-header">🔽 Conversion Funnel</div>
+        <div id="funnel-section"><div class="loading">Loading funnel…</div></div>`;
+
+    const _from = document.getElementById('analytics-range')?.value || 'now-24h';
+    _loadJourney(_from, _selectedService);
+    _loadFunnel(_from, _selectedService);
+}
+
+// ── User Journey (Sankey) ─────────────────────────────────────────────────────
+async function _loadJourney(from, service) {
+    try {
+        let url = `/api/analytics/journey?from=${encodeURIComponent(from)}`;
+        if (service) url += `&service=${encodeURIComponent(service)}`;
+        const res = await fetch(url);
+        const d = await res.json();
+        if (d.error) throw new Error(d.error);
+        _renderJourney(d);
+    } catch (err) {
+        const el = document.getElementById('journey-section');
+        if (el) el.innerHTML = `<div style="color:#f85149;padding:1rem">Failed: ${err.message}</div>`;
+    }
+}
+
+function _renderJourney(d) {
+    const el = document.getElementById('journey-section');
+    if (!el) return;
+    if (!d.nodes || d.nodes.length === 0) {
+        el.innerHTML = '<div style="color:#484f58;padding:1rem">No navigation data — browse the app to generate sessions.</div>';
+        return;
+    }
+
+    // Inject subtitle + container
+    el.innerHTML = `<div style="color:#8b949e;font-size:13px;margin-bottom:.75rem">
+        ${d.totalNavigations.toLocaleString()} navigations across ${d.nodes.length} unique pages
+    </div><div id="journey-rf-wrap"></div>`;
+
+    // Fallback if ReactFlow CDN didn't load
+    const _RF = window.ReactFlow || {};
+    const RF = _RF.ReactFlow;
+    if (!RF) {
+        el.innerHTML += _journeyTableFallback(d);
+        return;
+    }
+    const {Background, Controls, applyNodeChanges} = _RF;
+
+    const allIds = new Set(d.nodes.map(n => n.id));
+    const allLinks = (d.links || []).filter(l => l.from !== l.to && allIds.has(l.from) && allIds.has(l.to));
+
+    // BFS depth from single root (most common session-start page)
+    const serverEntries = (d.entryPages || []).filter(id => allIds.has(id));
+    const incomingCount = new Map([...allIds].map(id => [id, 0]));
+    allLinks.forEach(l => incomingCount.set(l.to, (incomingCount.get(l.to) || 0) + 1));
+    const root = serverEntries[0]
+        || [...allIds].sort((a, b) => (incomingCount.get(a) || 0) - (incomingCount.get(b) || 0))[0];
+
+    const depthOf = new Map([[root, 0]]);
+    const bfsQ = [root];
+    while (bfsQ.length) {
+        const cur = bfsQ.shift();
+        const cd = depthOf.get(cur);
+        allLinks.filter(l => l.from === cur && !depthOf.has(l.to))
+            .forEach(l => { depthOf.set(l.to, cd + 1); bfsQ.push(l.to); });
+    }
+    const maxDepth = Math.max(0, ...[...depthOf.values()]);
+    [...allIds].forEach(id => { if (!depthOf.has(id)) depthOf.set(id, maxDepth + 1); });
+
+    // Group nodes by depth column; sort each column by visits desc
+    const columns = new Map();
+    d.nodes.forEach(n => {
+        const dep = depthOf.get(n.id) ?? 0;
+        if (!columns.has(dep)) columns.set(dep, []);
+        columns.get(dep).push(n);
+    });
+    columns.forEach(col => col.sort((a, b) => b.visits - a.visits));
+
+    // Compute outgoing counts for drop-off %
+    const outgoing = new Map();
+    allLinks.forEach(l => outgoing.set(l.from, (outgoing.get(l.from) || 0) + l.count));
+
+    // Build ReactFlow nodes — sanitize IDs
+    const nid = path => 'n_' + path.replace(/[^a-zA-Z0-9]/g, '_');
+
+    const ENTRY_ID = '__entry__';
+    const COL_W = 250;
+    const ROW_H = 120;
+
+    const rfNodes = [];
+
+    // "Entry Points" anchor node
+    const entryColNodes = columns.get(0) || [];
+    const entryMidY = entryColNodes.length > 0
+        ? ((entryColNodes.length - 1) * ROW_H) / 2
+        : 0;
+    rfNodes.push({
+        id: ENTRY_ID,
+        position: {x: 0, y: entryMidY},
+        sourcePosition: 'right',
+        targetPosition: 'left',
+        data: {label: 'Entry Points'},
+        style: {
+            background: '#1c2128', border: '1px solid #444c56',
+            borderRadius: '6px', padding: '10px 18px',
+            color: '#8b949e', fontSize: '13px', fontWeight: 600,
+            minWidth: '120px', textAlign: 'center',
+        },
+    });
+
+    // Page nodes — sourcePosition/targetPosition force horizontal bezier edges
+    columns.forEach((col, dep) => {
+        col.forEach((n, i) => {
+            const outCount = outgoing.get(n.id) || 0;
+            const dropOff = n.visits > 0
+                ? Math.min(100, Math.round((1 - outCount / n.visits) * 100))
+                : 100;
+            const shortPath = n.id.length > 20 ? '…' + n.id.slice(-18) : n.id;
+            const colour = _pageColor('http://x' + n.id);
+
+            rfNodes.push({
+                id: nid(n.id),
+                position: {x: (dep + 1) * COL_W, y: i * ROW_H},
+                sourcePosition: 'right',
+                targetPosition: 'left',
+                data: {label: React.createElement('div', {
+                    title: `Exit rate: ${dropOff}% of visits did not navigate forward`,
+                    style: {textAlign: 'center', lineHeight: 1.4},
+                },
+                    React.createElement('div', {
+                        style: {fontSize: '11px', color: '#8b949e', marginBottom: '4px',
+                            borderBottom: `2px solid ${colour}`, paddingBottom: '4px'},
+                    }, shortPath),
+                    React.createElement('div', {style: {fontSize: '18px', fontWeight: 700, color: '#c9d1d9'}},
+                        n.visits.toLocaleString())
+                )},
+                style: {
+                    background: '#161b22', border: `1px solid #30363d`,
+                    borderRadius: '6px', padding: '8px 12px',
+                    minWidth: '140px', textAlign: 'center',
+                    boxShadow: `0 0 0 1px ${colour}22`,
+                },
+            });
+        });
+    });
+
+    // Forward-only edges (depthOf(to) > depthOf(from)) — eliminates back-nav mess.
+    // Positions are explicit so forward-filter won't collapse layout.
+    const fwdLinks = allLinks.filter(l =>
+        (depthOf.get(l.to) ?? 0) > (depthOf.get(l.from) ?? 0)
+    );
+
+    const rfEdges = [];
+
+    // Entry → depth-0 page nodes
+    (columns.get(0) || []).forEach(n => {
+        rfEdges.push({
+            id: `e_entry_${nid(n.id)}`,
+            source: ENTRY_ID, target: nid(n.id),
+            type: 'default',
+            style: {stroke: '#444c56', strokeWidth: 2},
+            animated: false,
+            markerEnd: {type: 'arrowclosed', color: '#444c56'},
+        });
+    });
+
+    // Forward page-to-page transitions only
+    fwdLinks.forEach(l => {
+        const colour = _pageColor('http://x' + l.from);
+        rfEdges.push({
+            id: `e_${nid(l.from)}_${nid(l.to)}`,
+            source: nid(l.from), target: nid(l.to),
+            type: 'default',
+            label: String(l.count),
+            style: {stroke: colour, strokeWidth: 2},
+            animated: false,
+            markerEnd: {type: 'arrowclosed', color: colour},
+        });
+    });
+
+    // JourneyApp component (no JSX)
+    function JourneyApp({initialNodes, edges}) {
+        const [nodes, setNodes] = React.useState(initialNodes);
+        const onChange = React.useCallback(
+            changes => setNodes(nds => applyNodeChanges(changes, nds)),
+            []
+        );
+        return React.createElement(RF, {
+            nodes, edges,
+            onNodesChange: onChange,
+            fitView: true,
+            fitViewOptions: {padding: 0.15},
+            nodesDraggable: true,
+            nodesConnectable: false,
+            elementsSelectable: true,
+            proOptions: {hideAttribution: true},
+        },
+            React.createElement(Background, {color: '#21262d', gap: 20, variant: 'dots'}),
+            React.createElement(Controls, {showInteractive: false})
+        );
+    }
+
+    if (_journeyRoot) { _journeyRoot.unmount(); _journeyRoot = null; }
+    const wrap = document.getElementById('journey-rf-wrap');
+    _journeyRoot = ReactDOM.createRoot(wrap);
+    _journeyRoot.render(React.createElement(JourneyApp, {initialNodes: rfNodes, edges: rfEdges}));
+}
+
+function _journeyTableFallback(d) {
+    const maxV = Math.max(...d.nodes.map(n => n.visits), 1);
+    return `<div class="chart-card"><div class="chart-title">Page Visits</div><div class="bar-chart">
+    ${d.nodes.slice(0, 10).map(n => `<div class="bar-row">
+        <div class="bar-label">${_truncate(n.id, 28)}</div>
+        <div class="bar-track"><div class="bar-fill bar-fill-teal" style="width:${(n.visits/maxV*100).toFixed(1)}%"></div></div>
+        <div class="bar-val">${n.visits}</div>
+    </div>`).join('')}
+    </div></div>`;
+}
+
+// ── Conversion Funnel ─────────────────────────────────────────────────────────
+async function _loadFunnel(from, service) {
+    try {
+        let url = `/api/analytics/funnel?from=${encodeURIComponent(from)}`;
+        if (service) url += `&service=${encodeURIComponent(service)}`;
+        const res = await fetch(url);
+        const d = await res.json();
+        if (d.error) throw new Error(d.error);
+        _renderFunnel(d);
+    } catch (err) {
+        const el = document.getElementById('funnel-section');
+        if (el) el.innerHTML = `<div style="color:#f85149;padding:1rem">Failed: ${err.message}</div>`;
+    }
+}
+
+function _renderFunnel(d) {
+    const el = document.getElementById('funnel-section');
+    if (!el) return;
+    const funnel = d.funnel || [];
+    if (!funnel.length || d.totalEntries === 0) {
+        el.innerHTML = '<div style="color:#484f58;padding:1rem">No funnel data yet.</div>';
+        return;
+    }
+    const W = 800, maxW = W - 140;
+    const stepColors = ['#00bcd4','#29b6f6','#7c4dff','#f06292','#ff7043'];
+    const top = funnel[0].sessions || 1;
+    const lastStep = funnel[funnel.length - 1];
+    const overallConv = Math.round((lastStep.sessions / top) * 100);
+
+    const bars = funnel.map((s, i) => {
+        const bw = Math.max(4, Math.round((s.pctOfTop / 100) * maxW));
+        const y = i * 92;
+        const color = stepColors[i % stepColors.length];
+        const isLast = i === funnel.length - 1;
+        const dropLabel = !isLast && s.dropOff > 0
+            ? `<text x="${Math.max(bw + 8, 60)}" y="74" font-size="11" fill="#f85149">↓ ${s.dropOff.toLocaleString()} dropped (${100 - (funnel[i+1]?.pctOfPrev||0)}%)</text>`
+            : '';
+        return `<g transform="translate(0,${y})">
+            <rect x="0" y="0" width="${bw}" height="60" fill="${color}" rx="4" opacity=".88"/>
+            <text x="10" y="26" fill="rgba(255,255,255,.95)" font-size="13" font-weight="600">${_esc(s.step)}</text>
+            <text x="10" y="44" fill="rgba(255,255,255,.7)" font-size="11">${s.sessions.toLocaleString()} sessions</text>
+            <text x="${bw + 8}" y="35" fill="${color}" font-size="14" font-weight="700" dominant-baseline="middle">${s.pctOfTop}%</text>
+            ${dropLabel}
+        </g>`;
+    }).join('');
+
+    el.innerHTML = `
+    <div class="kpi-grid kpi-grid-sm" style="margin-bottom:1.25rem">
+        ${kpi('🚪','Funnel Entries',top.toLocaleString(),'')}
+        ${kpi('✅','Completed',lastStep.sessions.toLocaleString(),'')}
+        ${kpi('📈','Overall Conversion',overallConv+'%',overallConv>=20?'':'kpi-error')}
+        ${kpi('↩️','Total Drop-off',(top-lastStep.sessions).toLocaleString(),'')}
+    </div>
+    <div style="overflow-x:auto">
+        <svg width="${W}" height="${funnel.length*92}" viewBox="0 0 ${W} ${funnel.length*92}" style="display:block;min-width:400px;max-width:100%">
+            ${bars}
+        </svg>
+    </div>`;
 }
 
 function kpi(icon, label, value, cls) {

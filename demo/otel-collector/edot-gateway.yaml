@@ -11,12 +11,9 @@ receivers:
 
 connectors:
   # Elastic APM connector — aggregates spans into service-level metrics
-  # so the service appears in Elastic APM Services UI
   elasticapm: {}
 
   # Routing connector — splits rrweb replay logs from application logs
-  # Route on instrumentation scope name (most reliable — scope is always set by replayLogger).
-  # All replay logs (replay-started + rrweb events) use scope "elastic-rrweb".
   routing/logs:
     default_pipelines: [logs/app]
     error_mode: ignore
@@ -26,18 +23,15 @@ connectors:
         pipelines: [logs/replay]
 
 processors:
-  # Standard batch for traces/logs
   batch:
     send_batch_size: 1000
     timeout: 1s
     send_batch_max_size: 1500
 
-  # Metrics need max_size=0 to avoid splitting metric requests
   batch/metrics:
     send_batch_max_size: 0
     timeout: 1s
 
-  # EDOT APM processor — enriches traces with APM metadata (transaction type, etc.)
   elasticapm: {}
 
   memory_limiter:
@@ -45,11 +39,7 @@ processors:
     limit_mib: 512
 
 exporters:
-  # Single exporter for ALL default signals (traces, metrics, app logs)
-  # mapping.mode: otel → routes to correct default data streams:
-  #   traces  → traces-apm.*-default
-  #   metrics → metrics-otel.*-default
-  #   logs    → logs-otel.*-default
+  # ── Cloud Serverless (primary) ────────────────────────────────────────────────
   elasticsearch/otel:
     endpoints:
       - https://${ES_HOST}
@@ -59,11 +49,28 @@ exporters:
     sending_queue:
       enabled: true
 
-  # Dedicated exporter for rrweb session replay logs — custom index for player
   elasticsearch/replay:
     endpoints:
       - https://${ES_HOST}
     api_key: ${ES_KEY}
+    logs_index: logs-rum.replay-default
+    mapping:
+      mode: otel
+    sending_queue:
+      enabled: true
+
+  # ── Local Docker Elasticsearch (Kibana dev) ───────────────────────────────────
+  elasticsearch/local-otel:
+    endpoints:
+      - http://host.docker.internal:9200
+    mapping:
+      mode: otel
+    sending_queue:
+      enabled: true
+
+  elasticsearch/local-replay:
+    endpoints:
+      - http://host.docker.internal:9200
     logs_index: logs-rum.replay-default
     mapping:
       mode: otel
@@ -75,43 +82,34 @@ exporters:
 
 service:
   pipelines:
-    # Traces → APM processor enrichment → Elastic APM connector (metric aggregation)
-    #       → elasticsearch/otel (traces-apm.*-default)
     traces:
       receivers: [otlp]
       processors: [memory_limiter, batch, elasticapm]
-      exporters: [debug, elasticapm, elasticsearch/otel]
+      exporters: [debug, elasticapm, elasticsearch/otel, elasticsearch/local-otel]
 
-    # Raw metrics from browser (WebVitals LCP/FID/CLS etc.)
-    #   → elasticsearch/otel (metrics-otel.*-default)
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, batch/metrics]
-      exporters: [debug, elasticsearch/otel]
+      exporters: [debug, elasticsearch/otel, elasticsearch/local-otel]
 
-    # Pre-aggregated APM metrics produced by the elasticapm connector
-    #   → elasticsearch/otel (metrics-otel.*-default)
     metrics/aggregated-otel-metrics:
       receivers: [elasticapm]
       processors: []
-      exporters: [debug, elasticsearch/otel]
+      exporters: [debug, elasticsearch/otel, elasticsearch/local-otel]
 
-    # Receive all incoming logs, hand off to routing connector
     logs/in:
       receivers: [otlp]
       exporters: [routing/logs]
 
-    # rrweb session replay events → dedicated replay index
     logs/replay:
       receivers: [routing/logs]
       processors: [memory_limiter, batch]
-      exporters: [elasticsearch/replay, debug]
+      exporters: [elasticsearch/replay, elasticsearch/local-replay, debug]
 
-    # Application logs / errors / console → default OTel logs index
     logs/app:
       receivers: [routing/logs]
       processors: [memory_limiter, batch]
-      exporters: [debug, elasticapm, elasticsearch/otel]
+      exporters: [debug, elasticapm, elasticsearch/otel, elasticsearch/local-otel]
 
   telemetry:
     logs:

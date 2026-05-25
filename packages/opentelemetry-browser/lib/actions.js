@@ -49,11 +49,23 @@ export function recordException(error, attrs = {}) {
         const tracer = trace.getTracer('elastic.rum.actions');
         const activeSpan = trace.getActiveSpan();
 
+        // Build exception attrs as span attributes so they survive ES ingestion.
+        // span.recordException() adds these as a span EVENT which EDOT Collector
+        // drops when exporting to Elasticsearch — setting them on the span attributes
+        // ensures they are queryable and visible in the Kibana session replay plugin.
+        const exceptionAttrs = {
+            'exception.message': error?.message ?? String(error),
+            'exception.type': error?.name ?? 'Error',
+            'exception.stacktrace': error?.stack ?? '',
+            'event.outcome': 'failure',
+        };
+
         if (activeSpan) {
             activeSpan.recordException(error);
             activeSpan.setStatus({code: SpanStatusCode.ERROR});
             activeSpan.setAttributes({
                 'session.id': _getSessionId?.() ?? '',
+                ...exceptionAttrs,
                 ...attrs,
             });
         } else {
@@ -63,6 +75,7 @@ export function recordException(error, attrs = {}) {
                 'page.url.path': window.location.pathname,
                 'session.id': _getSessionId?.() ?? '',
                 ...(_getGlobalAttrs?.() ?? {}),
+                ...exceptionAttrs,
                 ...attrs,
             });
             span.recordException(error);
